@@ -2,6 +2,9 @@
 #include "stringbuffer.h"
 #include "stringfn.h"
 #include <ctype.h>
+#include <limits.h>
+#include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -42,6 +45,17 @@ struct JsonValue *json_parse(char *text)
   size_t           offset = 0;
   struct JsonValue *value = _json_parse(text, length, &offset);
 
+  if (value == NULL)
+  {
+    return(NULL);
+  }
+
+  if (offset < length)
+  {
+    // skip trailing whitespaces
+    _json_skip_whitespaces(text, length, &offset);
+  }
+
   if (offset < length)
   {
     // we have some leftovers that we can't parse
@@ -68,7 +82,21 @@ char *json_stringify_with_options(struct JsonValue *value, bool multi_line, size
 
   struct StringBuffer *buffer      = stringbuffer_new();
   struct StringBuffer *work_buffer = stringbuffer_new_with_options(100, true);
-  bool                done         = _json_stringify(value, buffer, multi_line, indentation, 0, false, work_buffer);
+
+  if (buffer == NULL || work_buffer == NULL)
+  {
+    if (buffer != NULL)
+    {
+      stringbuffer_release(buffer);
+    }
+    if (work_buffer != NULL)
+    {
+      stringbuffer_release(work_buffer);
+    }
+    return(NULL);
+  }
+
+  bool done = _json_stringify(value, buffer, multi_line, indentation, 0, false, work_buffer);
   stringbuffer_release(work_buffer);
   if (!done)
   {
@@ -107,6 +135,12 @@ void json_release(struct JsonValue *value)
     return;
   }
 
+  if (value->value == NULL)
+  {
+    _json_free(value);
+    return;
+  }
+
   switch (value->type)
   {
   case JSON_TYPE_OBJECT:
@@ -119,6 +153,7 @@ void json_release(struct JsonValue *value)
 
   case JSON_TYPE_STRING:
     _json_free(value->value->string);
+    break;
 
   default:
     // no need to release
@@ -161,8 +196,19 @@ static struct JsonValue *_json_create_null_value(void)
 {
   struct JsonValue *value = malloc(sizeof(struct JsonValue));
 
+  if (value == NULL)
+  {
+    return(NULL);
+  }
+
   value->type  = JSON_TYPE_NULL;
   value->value = malloc(sizeof(union JsonValueUnion));
+
+  if (value->value == NULL)
+  {
+    free(value);
+    return(NULL);
+  }
 
   return(value);
 }
@@ -191,7 +237,7 @@ static struct JsonValue *_json_parse(char *text, size_t length, size_t *offset)
     return(_json_parse_array(text, length, offset));
   }
 
-  if (text[*offset] == '-' || isdigit(text[*offset]))
+  if (text[*offset] == '-' || isdigit((unsigned char)text[*offset]))
   {
     return(_json_parse_number(text, length, offset));
   }
@@ -224,12 +270,23 @@ static struct JsonValue *_json_parse_object(char *text, size_t length, size_t *o
   *offset = *offset + 1;
 
   struct HashTable *object = hashtable_new();
-  struct JsonValue *value  = _json_create_null_value();
+  if (object == NULL)
+  {
+    return(NULL);
+  }
+
+  struct JsonValue *value = _json_create_null_value();
+  if (value == NULL)
+  {
+    hashtable_release(object);
+    return(NULL);
+  }
   value->type          = JSON_TYPE_OBJECT;
   value->value->object = object;
 
   bool found_separator      = false;
   bool can_start_next_entry = true;
+  bool found_end            = false;
   for ( ; *offset < length; *offset = *offset + 1)
   {
     // skip whitespaces
@@ -263,9 +320,10 @@ static struct JsonValue *_json_parse_object(char *text, size_t length, size_t *o
         return(NULL);
       }
     }
-    else if (!found_separator && text[index] == '}')
+    else if (text[index] == '}')
     {
-      *offset = *offset + 1;
+      *offset   = *offset + 1;
+      found_end = true;
       break;
     }
     else if (can_start_next_entry && text[index] == '"')
@@ -282,11 +340,22 @@ static struct JsonValue *_json_parse_object(char *text, size_t length, size_t *o
       can_start_next_entry = false;
       found_separator      = false;
     }
-    else if (!found_separator && text[index] == ',')
+    else if (!can_start_next_entry && text[index] == ',')
     {
       found_separator      = true;
       can_start_next_entry = true;
     }
+    else
+    {
+      json_release(value);
+      return(NULL);
+    }
+  }
+
+  if (!found_end)
+  {
+    json_release(value);
+    return(NULL);
   }
 
   return(value);
@@ -301,12 +370,23 @@ static struct JsonValue *_json_parse_array(char *text, size_t length, size_t *of
 
   *offset = *offset + 1;
 
-  struct Vector    *array = vector_new_with_options(100 /* initial size */, true /* allow resize */);
+  struct Vector *array = vector_new_with_options(100 /* initial size */, true /* allow resize */);
+  if (array == NULL)
+  {
+    return(NULL);
+  }
+
   struct JsonValue *value = _json_create_null_value();
+  if (value == NULL)
+  {
+    vector_release(array);
+    return(NULL);
+  }
   value->type         = JSON_TYPE_ARRAY;
   value->value->array = array;
 
   bool found_seperator = true;
+  bool found_end       = false;
   for ( ; *offset < length; *offset = *offset + 1)
   {
     // skip whitespaces
@@ -320,7 +400,14 @@ static struct JsonValue *_json_parse_array(char *text, size_t length, size_t *of
 
     if (text[index] == ']')
     {
-      *offset = *offset + 1;
+      if (found_seperator && vector_size(array) > 0)
+      {
+        // trailing separator
+        json_release(value);
+        return(NULL);
+      }
+      *offset   = *offset + 1;
+      found_end = true;
       break;
     }
     else if (text[index] == ',')
@@ -346,7 +433,12 @@ static struct JsonValue *_json_parse_array(char *text, size_t length, size_t *of
         return(NULL);
       }
 
-      vector_push(array, array_item);
+      if (!vector_push(array, array_item))
+      {
+        json_release(array_item);
+        json_release(value);
+        return(NULL);
+      }
 
       // we are in next char now, but for loop will advance it one more, so go back 1
       *offset = *offset - 1;
@@ -356,6 +448,12 @@ static struct JsonValue *_json_parse_array(char *text, size_t length, size_t *of
       json_release(value);
       return(NULL);
     }
+  }
+
+  if (!found_end)
+  {
+    json_release(value);
+    return(NULL);
   }
 
   return(value);
@@ -368,50 +466,69 @@ static struct JsonValue *_json_parse_string(char *text, size_t length, size_t *o
     return(NULL);
   }
 
-  size_t              delta_offset = 0;
-  bool                in_escape    = false;
-  bool                found_end    = false;
-  struct StringBuffer *buffer      = stringbuffer_new_with_options(100 /* initial size */, true /* allow resize */);
+  bool                in_escape = false;
+  bool                found_end = false;
+  size_t              end_index = 0;
+  struct StringBuffer *buffer   = stringbuffer_new_with_options(100 /* initial size */, true /* allow resize */);
+  if (buffer == NULL)
+  {
+    return(NULL);
+  }
+
   for (size_t index = *offset + 1; index < length; index++)
   {
     char character = text[index];
+    bool appended  = true;
 
     if (in_escape)
     {
-      in_escape    = false;
-      delta_offset = delta_offset + 1;
+      in_escape = false;
 
       if (character == 'b')
       {
-        stringbuffer_append(buffer, '\b');
+        appended = stringbuffer_append(buffer, '\b');
       }
       else if (character == 'f')
       {
-        stringbuffer_append(buffer, '\f');
+        appended = stringbuffer_append(buffer, '\f');
       }
       else if (character == 'n')
       {
-        stringbuffer_append(buffer, '\n');
+        appended = stringbuffer_append(buffer, '\n');
       }
       else if (character == 'r')
       {
-        stringbuffer_append(buffer, '\r');
+        appended = stringbuffer_append(buffer, '\r');
       }
       else if (character == 't')
       {
-        stringbuffer_append(buffer, '\t');
+        appended = stringbuffer_append(buffer, '\t');
       }
       else if (character == '"')
       {
-        stringbuffer_append(buffer, '"');
+        appended = stringbuffer_append(buffer, '"');
       }
       else if (character == '\\')
       {
-        stringbuffer_append(buffer, '\\');
+        appended = stringbuffer_append(buffer, '\\');
+      }
+      else if (character == '/')
+      {
+        appended = stringbuffer_append(buffer, '/');
       }
       else if (character == 'u')
       {
-        stringbuffer_append_string(buffer, "\\u");
+        // unicode escapes are kept as is, but must be followed by 4 hex digits
+        if (index + 4 >= length ||
+            !isxdigit((unsigned char)text[index + 1]) ||
+            !isxdigit((unsigned char)text[index + 2]) ||
+            !isxdigit((unsigned char)text[index + 3]) ||
+            !isxdigit((unsigned char)text[index + 4]))
+        {
+          stringbuffer_release(buffer);
+          return(NULL);
+        }
+        appended = stringbuffer_append_string(buffer, "\\u");
       }
       else
       {
@@ -427,11 +544,18 @@ static struct JsonValue *_json_parse_string(char *text, size_t length, size_t *o
     else if (character == '"')
     {
       found_end = true;
+      end_index = index;
       break;
     }
     else
     {
-      stringbuffer_append(buffer, character);
+      appended = stringbuffer_append(buffer, character);
+    }
+
+    if (!appended)
+    {
+      stringbuffer_release(buffer);
+      return(NULL);
     }
   }
 
@@ -441,12 +565,24 @@ static struct JsonValue *_json_parse_string(char *text, size_t length, size_t *o
     return(NULL);
   }
 
-  // new offset is now previous offset + 2 (start/end ") + content length + escape characters cound
-  *offset = *offset + delta_offset + stringbuffer_get_content_size(buffer) + 2;
   struct JsonValue *value = _json_create_null_value();
+  if (value == NULL)
+  {
+    stringbuffer_release(buffer);
+    return(NULL);
+  }
+
   value->type          = JSON_TYPE_STRING;
   value->value->string = stringbuffer_to_string(buffer);
   stringbuffer_release(buffer);
+
+  if (value->value->string == NULL)
+  {
+    json_release(value);
+    return(NULL);
+  }
+
+  *offset = end_index + 1;
 
   return(value);
 } /* _json_parse_string */
@@ -458,44 +594,98 @@ static struct JsonValue *_json_parse_number(char *text, size_t length, size_t *o
     return(NULL);
   }
 
-  size_t start               = *offset;
-  bool   found_decimal_point = false;
-  for ( ; *offset < length; *offset = *offset + 1)
-  {
-    size_t index = *offset;
+  size_t start = *offset;
+  size_t index = start;
 
-    char   character = text[index];
-    if (isdigit(character) || (index == start && character == '-'))
+  if (index < length && text[index] == '-')
+  {
+    index = index + 1;
+  }
+
+  // integer part: 0 or [1-9][0-9]*
+  if (index >= length || !isdigit((unsigned char)text[index]))
+  {
+    return(NULL);
+  }
+  if (text[index] == '0')
+  {
+    index = index + 1;
+    if (index < length && isdigit((unsigned char)text[index]))
     {
-      // continue
+      // leading zero
+      return(NULL);
     }
-    else if (character == '.' && !found_decimal_point)
+  }
+  else
+  {
+    while (index < length && isdigit((unsigned char)text[index]))
     {
-      found_decimal_point = true;
-    }
-    else
-    {
-      break;
+      index = index + 1;
     }
   }
 
-  if (start == *offset)
+  // fraction part
+  if (index < length && text[index] == '.')
+  {
+    index = index + 1;
+    if (index >= length || !isdigit((unsigned char)text[index]))
+    {
+      return(NULL);
+    }
+    while (index < length && isdigit((unsigned char)text[index]))
+    {
+      index = index + 1;
+    }
+  }
+
+  // exponent part
+  if (index < length && (text[index] == 'e' || text[index] == 'E'))
+  {
+    index = index + 1;
+    if (index < length && (text[index] == '+' || text[index] == '-'))
+    {
+      index = index + 1;
+    }
+    if (index >= length || !isdigit((unsigned char)text[index]))
+    {
+      return(NULL);
+    }
+    while (index < length && isdigit((unsigned char)text[index]))
+    {
+      index = index + 1;
+    }
+  }
+
+  if (start > (size_t)INT_MAX)
+  {
+    return(NULL);
+  }
+
+  char *subtext = stringfn_substring(text, (int)start, index - start);
+  if (subtext == NULL)
   {
     return(NULL);
   }
 
   struct JsonValue *value = _json_create_null_value();
-  value->type = JSON_TYPE_NUMBER;
-  char             *subtext = stringfn_substring(text, (int)start, *offset - start);
+  if (value == NULL)
+  {
+    _json_free(subtext);
+    return(NULL);
+  }
+
+  value->type          = JSON_TYPE_NUMBER;
   value->value->number = strtold(subtext, NULL);
   _json_free(subtext);
+
+  *offset = index;
 
   return(value);
 } /* _json_parse_number */
 
 static struct JsonValue *_json_parse_boolean(char *text, size_t length, size_t *offset)
 {
-  if (text == NULL)
+  if (text == NULL || *offset > length)
   {
     return(NULL);
   }
@@ -505,6 +695,10 @@ static struct JsonValue *_json_parse_boolean(char *text, size_t length, size_t *
   if ((*offset + 4 <= length) && stringfn_starts_with(subtext, "true"))
   {
     struct JsonValue *value = _json_create_null_value();
+    if (value == NULL)
+    {
+      return(NULL);
+    }
     value->type           = JSON_TYPE_BOOLEAN;
     value->value->boolean = true;
     *offset               = *offset + 4;
@@ -514,6 +708,10 @@ static struct JsonValue *_json_parse_boolean(char *text, size_t length, size_t *
   else if ((*offset + 5 <= length) && stringfn_starts_with(subtext, "false"))
   {
     struct JsonValue *value = _json_create_null_value();
+    if (value == NULL)
+    {
+      return(NULL);
+    }
     value->type           = JSON_TYPE_BOOLEAN;
     value->value->boolean = false;
 
@@ -554,7 +752,7 @@ static bool _json_skip_whitespaces(char *text, size_t length, size_t *offset)
   // skip whitespaces
   for ( ; *offset < length; *offset = *offset + 1)
   {
-    if (!isspace(text[*offset]))
+    if (!isspace((unsigned char)text[*offset]))
     {
       break;
     }
@@ -578,6 +776,12 @@ static bool _json_parse_object_key(struct HashTable *object, char *text, size_t 
     return(false);
   }
   if (json_value->type != JSON_TYPE_STRING)
+  {
+    json_release(json_value);
+    return(false);
+  }
+
+  if (json_value->value == NULL || json_value->value->string == NULL)
   {
     json_release(json_value);
     return(false);
@@ -626,7 +830,7 @@ static void _json_release_hashtable_key_value(char *key, void *value)
 
 static bool _json_stringify(struct JsonValue *value, struct StringBuffer *buffer, bool multi_line, size_t indentation, size_t current_indentation, bool skip_indent, struct StringBuffer *work_buffer)
 {
-  if (value == NULL || buffer == NULL || work_buffer == NULL)
+  if (value == NULL || value->value == NULL || buffer == NULL || work_buffer == NULL)
   {
     return(false);
   }
@@ -661,11 +865,17 @@ static bool _json_stringify(struct JsonValue *value, struct StringBuffer *buffer
     break;
 
   case JSON_TYPE_STRING:
-    _json_stringify_string(value->value->string, buffer);
+    if (!_json_stringify_string(value->value->string, buffer))
+    {
+      return(false);
+    }
     break;
 
   case JSON_TYPE_NUMBER:
-    _json_stringify_number(value->value->number, buffer, work_buffer);
+    if (!_json_stringify_number(value->value->number, buffer, work_buffer))
+    {
+      return(false);
+    }
     break;
 
   case JSON_TYPE_BOOLEAN:
@@ -675,6 +885,9 @@ static bool _json_stringify(struct JsonValue *value, struct StringBuffer *buffer
   case JSON_TYPE_NULL:
     stringbuffer_append_string(buffer, "null");
     break;
+
+  default:
+    return(false);
   }
 
   return(true);
@@ -694,10 +907,22 @@ static bool _json_stringify_object(struct HashTable *object, struct StringBuffer
   }
   stringbuffer_append(buffer, '{');
 
+  if (indentation > SIZE_MAX - current_indentation)
+  {
+    return(false);
+  }
+
   size_t size = hashtable_size(object);
   if (size)
   {
     struct HashTableEntries entries = hashtable_entries(object);
+
+    if (entries.keys == NULL || entries.values == NULL)
+    {
+      _json_free(entries.keys);
+      _json_free(entries.values);
+      return(false);
+    }
 
     bool                    added            = false;
     size_t                  next_indentation = indentation + current_indentation;
@@ -725,6 +950,8 @@ static bool _json_stringify_object(struct HashTable *object, struct StringBuffer
 
         if (!_json_stringify_string(key, buffer))
         {
+          _json_free(entries.keys);
+          _json_free(entries.values);
           return(false);
         }
         stringbuffer_append(buffer, ':');
@@ -735,6 +962,8 @@ static bool _json_stringify_object(struct HashTable *object, struct StringBuffer
 
         if (!_json_stringify(value, buffer, multi_line, indentation, next_indentation, true, work_buffer))
         {
+          _json_free(entries.keys);
+          _json_free(entries.values);
           return(false);
         }
       }
@@ -766,6 +995,11 @@ static bool _json_stringify_array(struct Vector *array, struct StringBuffer *buf
   {
     _json_add_indentation(buffer, current_indentation);
   }
+  if (indentation > SIZE_MAX - current_indentation)
+  {
+    return(false);
+  }
+
   stringbuffer_append(buffer, '[');
 
   size_t size             = vector_size(array);
@@ -816,7 +1050,7 @@ static bool _json_stringify_string(char *text, struct StringBuffer *buffer)
   stringbuffer_append(buffer, '"');
   for (size_t index = 0; index < length; index++)
   {
-    char character = text[index];
+    unsigned char character = (unsigned char)text[index];
 
     if (character == '\b')
     {
@@ -846,9 +1080,22 @@ static bool _json_stringify_string(char *text, struct StringBuffer *buffer)
     {
       stringbuffer_append_string(buffer, "\\\\");
     }
+    else if (character < 0x20)
+    {
+      char          escaped[7];
+      const char    *hex_digits = "0123456789abcdef";
+      escaped[0] = '\\';
+      escaped[1] = 'u';
+      escaped[2] = '0';
+      escaped[3] = '0';
+      escaped[4] = hex_digits[(character >> 4) & 0x0F];
+      escaped[5] = hex_digits[character & 0x0F];
+      escaped[6] = '\0';
+      stringbuffer_append_string(buffer, escaped);
+    }
     else
     {
-      stringbuffer_append(buffer, character);
+      stringbuffer_append(buffer, (char)character);
     }
   }
   stringbuffer_append(buffer, '"');
@@ -859,15 +1106,27 @@ static bool _json_stringify_string(char *text, struct StringBuffer *buffer)
 
 static bool _json_stringify_number(long double value, struct StringBuffer *buffer, struct StringBuffer *work_buffer)
 {
-  if (buffer == NULL || work_buffer == NULL)
+  if (buffer == NULL || work_buffer == NULL || !isfinite(value))
   {
     return(false);
   }
 
   stringbuffer_clear(work_buffer);
-  stringbuffer_append_long_double(work_buffer, value);
-  char   *number_string   = stringbuffer_to_string(work_buffer);
-  size_t length           = strlen(number_string);
+  if (!stringbuffer_append_long_double(work_buffer, value))
+  {
+    return(false);
+  }
+  char *number_string = stringbuffer_to_string(work_buffer);
+  if (number_string == NULL)
+  {
+    return(false);
+  }
+  size_t length = strlen(number_string);
+  if (!length)
+  {
+    free(number_string);
+    return(false);
+  }
   size_t length_to_remove = 0;
   bool   stop_removing    = false;
   for (size_t index = length - 1; index > 0; index--)
@@ -895,10 +1154,10 @@ static bool _json_stringify_number(long double value, struct StringBuffer *buffe
     }
   }
 
-  stringbuffer_append_string_with_options(buffer, number_string, 0, length);
+  bool appended = stringbuffer_append_string_with_options(buffer, number_string, 0, length);
   free(number_string);
 
-  return(true);
+  return(appended);
 } /* _json_stringify_number */
 
 
