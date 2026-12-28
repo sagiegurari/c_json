@@ -1,7 +1,7 @@
 #include "test.h"
 
 
-void test_impl()
+void test_impl(void)
 {
   struct JsonValue *value;
   struct JsonValue *sub_value;
@@ -72,10 +72,22 @@ void test_impl()
   assert_true(sub_value->type == JSON_TYPE_NUMBER);
   assert_num_equal(sub_value->value->number, 77L);
   json_release(value);
+
+  value = json_parse("{\"a\":1");
+  assert_true_with_description(value == NULL, "incomplete object value");
+
+  value = json_parse("{\"a\":1 \"b\":2}");
+  assert_true_with_description(value == NULL, "missing separator object value");
+
+  value = json_parse("{x}");
+  assert_true_with_description(value == NULL, "invalid object value");
+
+  value = json_parse("{\"a\":1,}");
+  assert_true_with_description(value == NULL, "trailing separator object value");
 } /* test_impl */
 
 
-int main()
+int main(void)
 {
   test_run(test_impl);
 }

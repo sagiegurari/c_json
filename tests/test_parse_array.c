@@ -1,7 +1,7 @@
 #include "test.h"
 
 
-void test_impl()
+void test_impl(void)
 {
   struct JsonValue *value;
   struct JsonValue *sub_value;
@@ -73,10 +73,25 @@ void test_impl()
   assert_true(sub_value->type == JSON_TYPE_NUMBER);
   assert_num_equal(sub_value->value->number, 2L);
   json_release(value);
+
+  value = json_parse("[\"\\u0041\",2]");
+  assert_true_with_description(value != NULL, "unicode escape array not detected");
+  assert_size_equal(vector_size(value->value->array), 2);
+  sub_value = vector_get(value->value->array, 0);
+  assert_string_equal(sub_value->value->string, "\\u0041");
+  sub_value = vector_get(value->value->array, 1);
+  assert_num_equal(sub_value->value->number, 2L);
+  json_release(value);
+
+  value = json_parse("[1,2");
+  assert_true_with_description(value == NULL, "incomplete array value");
+
+  value = json_parse("[1,]");
+  assert_true_with_description(value == NULL, "trailing separator array value");
 } /* test_impl */
 
 
-int main()
+int main(void)
 {
   test_run(test_impl);
 }
