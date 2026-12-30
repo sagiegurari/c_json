@@ -1,6 +1,6 @@
 # json
 
-[![CI](https://github.com/sagiegurari/c_json/workflows/CI/badge.svg?branch=master)](https://github.com/sagiegurari/c_json/actions)
+[![CI](https://github.com/sagiegurari/c_json/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/sagiegurari/c_json/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/sagiegurari/c_json)](https://github.com/sagiegurari/c_json/releases)
 [![license](https://img.shields.io/github/license/sagiegurari/c_json)](https://github.com/sagiegurari/c_json/blob/master/LICENSE)
 
